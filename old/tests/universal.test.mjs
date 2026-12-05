@@ -1,0 +1,78 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import {reconstruct, eventFeed, impactOf, lossOf, parseCaptureTime, displayedScore, trainLockAt} from '../src/engine.js';
+const read=name=>JSON.parse(fs.readFileSync(new URL('../data/'+name+'.json',import.meta.url)));
+const top=read('topology'),rules=read('rules'),checkpoint=read('checkpoint');
+const events=read('captures').filter(e=>e.id<=428);
+const now=parseCaptureTime('24. 11. 2026, 08:10:00');
+const state=reconstruct(top,rules,checkpoint,events,now);
+assert.deepEqual(state.errors,[]);
+assert.equal(Object.keys(state.scoring).length,5);
+const last=eventFeed(state)[0];
+assert.equal(last.id,428);
+assert.equal(last.team,'Los Bandidos');
+assert.equal(last.previousOwner,'Spiriti');
+assert.equal(last.impact.changes['Los Bandidos'].direct,4);
+assert.equal(last.impact.changes['Los Bandidos'].total,7);
+assert.equal(last.impact.changes['Spiriti'].direct,-3);
+assert.equal(last.impact.changes['Spiriti'].total,-19);
+assert.ok(last.impact.retainedOnTakeover>=0);
+assert.ok(eventFeed(state,{team:'Spiriti'}).some(e=>e.id===428),'team filter must include losses');
+assert.ok(eventFeed(state,{team:'Los Bandidos'}).some(e=>e.id===428),'team filter must include gains');
+assert.ok(eventFeed(state,{kind:'takeover'}).every(e=>e.kind==='takeover'));
+for(const [team,score] of Object.entries(state.scoring)){
+ assert.equal(displayedScore(score,true)-displayedScore(score,false),score.area);
+ const atRisk=[...state.states.values()].filter(s=>s.category==='tram'&&s.owner===team).reduce((n,s)=>n+s.value*(s.is_terminus?rules.terminus_multiplier:1),0);
+ assert.equal(atRisk+(score.tram-atRisk)+score.train+score.metro+score.area,score.total);
+ const enemy=[...state.states.values()].find(s=>s.category==='tram'&&s.owner!==team&&s.needed<=5);
+ if(enemy)assert.ok(impactOf(state,enemy.id,rules,team));
+ const own=[...state.states.values()].find(s=>s.category==='tram'&&s.owner===team);
+ if(own)assert.ok(lossOf(state,own.id,rules,team));
+}
+
+const braníkId=top.stations.find(s=>s.category==='train'&&s.name==='Braník').id;
+const beforeLock=reconstruct(top,rules,checkpoint,events,parseCaptureTime('22. 11. 2026, 02:59:59'));
+const afterLock=reconstruct(top,rules,checkpoint,events,parseCaptureTime('22. 11. 2026, 03:00:00'));
+const muchLater=reconstruct(top,rules,checkpoint,events,parseCaptureTime('24. 11. 2026, 13:30:00'));
+assert.equal(trainLockAt(parseCaptureTime('21. 11. 2026, 08:06:43'),rules),parseCaptureTime('22. 11. 2026, 03:00:00'));
+assert.equal(beforeLock.states.get(braníkId).locked,false);
+assert.equal(afterLock.states.get(braníkId).locked,true);
+assert.equal(beforeLock.states.get(braníkId).value,8);
+assert.equal(afterLock.states.get(braníkId).value,8);
+assert.equal(muchLater.states.get(braníkId).value,8,'train value never decays, including during its event day');
+assert.equal(muchLater.states.get(braníkId).needed,null,'locked train cannot be recaptured');
+assert.deepEqual(muchLater.states.get(braníkId).pending,[],'locked train has no future decay');
+assert.equal(muchLater.states.get(braníkId).owner,'Yakuza');
+assert.equal(muchLater.scoring.Yakuza.train,8,'train score is retained after the end of its event day');
+assert.equal(muchLater.scoring['Cosa Nostra'].train,20);
+const kolovraty=top.stations.find(s=>s.category==='train'&&s.name==='Kolovraty').id;
+assert.equal(muchLater.states.get(kolovraty).owner,'Zemunski klan','same-day train takeover remains valid');
+assert.equal(muchLater.scoring['Zemunski klan'].train,24);
+
+// A new train event opens at 03:00, never decays and closes at the next 03:00.
+const newTrainName='Běchovice střed';
+const newTrainId=top.stations.find(s=>s.category==='train'&&s.name===newTrainName).id;
+const train4={id:900,datetime:'24. 11. 2026, 04:00:00',station:newTrainName,category:'train',team:'Cosa Nostra',value:4,author:'TEST'};
+const train5={id:901,datetime:'24. 11. 2026, 20:00:00',station:newTrainName,category:'train',team:'Yakuza',value:5,author:'TEST'};
+const noIncrease={...train5,id:902,value:5,team:'Spiriti',datetime:'24. 11. 2026, 22:00:00'};
+const tooLate={...train5,id:903,value:6,team:'Spiriti',datetime:'25. 11. 2026, 03:00:00'};
+const trainOpen=reconstruct(top,rules,checkpoint,[...events,train4],parseCaptureTime('24. 11. 2026, 19:00:00'));
+assert.equal(trainOpen.states.get(newTrainId).value,4);
+assert.equal(trainOpen.states.get(newTrainId).needed,5);
+assert.deepEqual(trainOpen.states.get(newTrainId).transitions,[]);
+assert.deepEqual(trainOpen.states.get(newTrainId).pending,[]);
+const trainTaken=reconstruct(top,rules,checkpoint,[...events,train4,train5],parseCaptureTime('24. 11. 2026, 23:00:00'));
+assert.equal(trainTaken.states.get(newTrainId).value,5);
+assert.equal(trainTaken.states.get(newTrainId).owner,'Yakuza');
+const invalid=reconstruct(top,rules,checkpoint,[...events,train4,train5,noIncrease,tooLate],parseCaptureTime('25. 11. 2026, 04:00:00'));
+assert.equal(invalid.states.get(newTrainId).value,5);
+assert.equal(invalid.states.get(newTrainId).owner,'Yakuza');
+assert.equal(invalid.states.get(newTrainId).locked,true);
+assert.equal(invalid.warnings.filter(x=>x.includes('Neplatná vlaková událost')).length,2);
+assert.equal(invalid.scoring.Spiriti.train,trainTaken.scoring.Spiriti.train,'invalid train events award no points');
+assert.deepEqual(beforeLock.states.get(braníkId).transitions,[],'train events have no decay timeline');
+assert.equal(beforeLock.states.get(braníkId).needed,9);
+assert.equal(afterLock.states.get(top.stations.find(s=>s.category==='train'&&s.name==='Satalice').id).value,6);
+console.log('OK: trains lock at 03:00, preserve their owner and value, retain scores and use zero tickets');
+
+console.log('OK: universal team scores, decay retention, event changes, event filters and team-based operations');
